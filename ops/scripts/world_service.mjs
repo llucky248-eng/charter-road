@@ -8,7 +8,8 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { decideRoute as coreDecideRoute, traderRng, cityDwellSeconds, routeSeconds, ROUTE_SECONDS, DEFAULT_ROUTE_SECONDS } from '../../src/sim/trader_core.js';
+import { decideRoute as coreDecideRoute, traderRng, hashSeed, cityDwellSeconds, routeSeconds, ROUTE_SECONDS, DEFAULT_ROUTE_SECONDS } from '../../src/sim/trader_core.js';
+import { detectFacts as chronicleFacts, chronicleDay, advanceSnapshot, nextEdition, readEditions } from '../../src/sim/chronicle.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ycjhcsxxtinipwailbjb.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inljamhjc3h4dGluaXB3YWlsYmpiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzM2NTc1MDAsImV4cCI6MjA4OTIzMzUwMH0.cBEiiVExRAnWVeUV3v6ZLYmcPe1hnPc4wdmKSvkRahY';
@@ -438,10 +439,12 @@ function generateWorldEvents() {
 // Live market pressure snapshot loaded at tick start — keyed as "cityId:itemId"
 const PRESSURE_MAP = {};
 
+let CHRONICLE_STORED = null; // world_state.chronicle as loaded: { editions, last }
+
 async function loadWorldState() {
   try {
     const rows = await sbFetch(
-      '/rest/v1/world_state?id=eq.main&select=day,frac,seed,active_events,next_event_day,market_drift,market_drift_day,contract_boards,contract_regen'
+      '/rest/v1/world_state?id=eq.main&select=day,frac,seed,active_events,next_event_day,market_drift,market_drift_day,contract_boards,contract_regen,chronicle'
     ) || [];
     const row = Array.isArray(rows) ? rows[0] : rows;
     if (row && typeof row === 'object') {
@@ -470,6 +473,7 @@ async function loadWorldState() {
           if (Array.isArray(board)) CONTRACT_BOARDS[cid] = board;
         }
       }
+      CHRONICLE_STORED = row.chronicle ?? null; // checked by nextEdition (the column is publicly writable)
       const { lastId, regen } = readAggWatermark(row.contract_regen);
       PRESSURE_LAST_EVENT_ID = lastId;
       WORLD_STATE_LOADED = true;
@@ -1374,7 +1378,50 @@ function advanceTraders(traders, totalSeconds, {
   if (pressure && tailFold && totalSeconds > 0) fold(); // the tail, so nothing is left over
 }
 
-function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
+// What the chronicle sees of one trader. Worth (gold + what the cargo on board
+// cost), gear and focus only change when a trip arrives: buying cargo moves gold
+// into cargo_cost, so worth stays put on departure. (A permit bought at departure
+// would lower it unseen until the next arrival; PERMIT_ITEMS is empty today.)
+function chronicleTrader(t) {
+  return {
+    id: t.id, name: t.name, gold: t.gold, worth: t.gold + (Number(t.cargo_cost) || 0),
+    gearTier: t.gear_tier || 0, focus: t.preferred_item || null,
+  };
+}
+
+// The world at a day boundary. peakWorth carries each trader's best worth so a
+// milestone is news only the first time. Pressure changes only at a fold (every
+// SIM_AGGREGATE_SECONDS, ~3.3 days), which runs after onStep has closed the
+// days before it, so a fold is seen by the day it happens in; between folds
+// there is no market news because the market did not move.
+function chronicleSnapshot(day, list, prev) {
+  return advanceSnapshot(prev, { day, traders: list, pressure: PRESSURE_MAP });
+}
+
+// Trip bookkeeping shared by simulateTraders and the live catch-up: take a probe
+// before a trader's tick, then newTrips lists the trips it finished in that tick.
+// Routes take ≥ 180s and a step is 60s, so a trip that ends in a step was already
+// on the road when the step began: its origin is from_id at probe time.
+function tripProbe(t) {
+  return {
+    from: t.state === 'traveling' ? t.from_id : null,
+    cargo: Object.values(t.inv || {}).reduce((a, q) => a + (q || 0), 0),
+    trips: t.trips_completed || 0,
+  };
+}
+function newTrips(t, probe) {
+  return (t.profit_history || []).filter(h => h.trip > probe.trips).map(h => ({
+    trader: t.id, from: probe.from, to: h.to, item: h.item, profit: h.profit, empty: probe.cargo === 0, n: h.trip,
+  }));
+}
+
+const CHRONICLE_NAMES = {
+  items: Object.fromEntries(ITEMS.map(i => [i.id, i.name])),
+  cities: Object.fromEntries(CITIES.map(c => [c, c[0].toUpperCase() + c.slice(1)])),
+  gear: GEAR_TIERS.map(g => g.name),
+};
+
+function simulateTraders({ days = 30, seed = 1, pressure = true, chronicle = false } = {}) {
   const saved = {
     world: { ...WORLD_STATE },
     events: WORLD_EVENTS.slice(),
@@ -1402,7 +1449,6 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
 
     const traders = TRADER_DEFS.map((def, i) => makeSeedTrader(def, i, SIM_NOW_ISO));
     const trips = []; // every completed trip: { trader, from, to, item, profit, empty }
-    const lastTrip = Object.fromEntries(traders.map(t => [t.id, 0]));
     const rescues = Object.fromEntries(traders.map(t => [t.id, 0]));
     const onRescue = ({ trader }) => { rescues[trader] += 1; };
     const living = Object.fromEntries(traders.map(t => [t.id, 0]));
@@ -1412,9 +1458,39 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
     const switchedTo = {};
     const totalSeconds = days * SIM_SECONDS_PER_DAY;
 
+    // Chronicle: at each day boundary compare the world with the day before.
+    // Steps are 60s and days 90s, and trips only arrive at step ends, so dating an
+    // arrival by its step gives odd days two steps and even days one (~3x quieter).
+    // Instead an arrival in a step that straddles midnight goes to either day, by
+    // a seeded draw weighted by how much of the step each day holds, and waits in
+    // `arrivals` until its day closes.
+    const news = [];
+    const traderNames = Object.fromEntries(traders.map(t => [t.id, t.name]));
+    const mirror = Object.fromEntries(traders.map(t => [t.id, chronicleTrader(t)]));
+    let dayStart = chronicle ? chronicleSnapshot(0, Object.values(mirror)) : null;
+    const arrivals = []; // { day, trader, state, trip, rescued }
+    let closedDays = 0, stepAt = 0;
+    const closeDay = (day) => {
+      const due = arrivals.filter(a => a.day <= day);
+      arrivals.splice(0, arrivals.length, ...arrivals.filter(a => a.day > day));
+      for (const a of due) mirror[a.trader] = a.state;
+      const snap = chronicleSnapshot(day, Object.values(mirror), dayStart);
+      const facts = chronicleFacts(dayStart, snap, {
+        trips: due.map(a => a.trip),
+        rescues: due.filter(a => a.rescued).map(a => a.trader),
+      });
+      news.push(chronicleDay({ day, facts, seed, names: CHRONICLE_NAMES, traders: traderNames }));
+      dayStart = snap;
+      closedDays = day;
+    };
+
     advanceTraders(traders, totalSeconds, {
       nowIso: SIM_NOW_ISO, pressure, onRescue, onLivingCost,
       onStep: (elapsed) => {
+        // Steps (60s) and days (90s) don't line up: close each day at the first step past it.
+        // Every arrival before this step is queued, so each finished day can close.
+        stepAt = elapsed;
+        while (chronicle && closedDays < Math.floor(elapsed / SIM_SECONDS_PER_DAY)) closeDay(closedDays + 1);
         WORLD_STATE.day = 1 + Math.floor(elapsed / SIM_SECONDS_PER_DAY);
         // Herds are counted per live-tick window (MAX_TICK), where live reviews share a board.
         if (elapsed % MAX_TICK === 0) {
@@ -1428,28 +1504,32 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
           market.minPressure = Math.min(market.minPressure, v);
         }
       },
-      // Routes take ≥ 180s and a step is 60s, so a trip that ends in this step
-      // was already on the road when the step began: its origin is from_id now.
-      beforeTick: (t) => ({
-        focus: t.preferred_item,
-        from: t.state === 'traveling' ? t.from_id : null,
-        cargo: Object.values(t.inv || {}).reduce((a, q) => a + (q || 0), 0),
-      }),
+      beforeTick: (t) => ({ ...tripProbe(t), focus: t.preferred_item, rescues: rescues[t.id] }),
       afterTick: (t, before) => {
         if (before.focus && t.preferred_item !== before.focus) { // a first pick is not a switch
           strategy.switches += 1;
           if (t.preferred_item) switchedTo[t.preferred_item] = (switchedTo[t.preferred_item] || 0) + 1;
         }
-        for (const h of t.profit_history) {
-          if (h.trip > lastTrip[t.id]) {
-            trips.push({ trader: t.id, from: before.from, to: h.to, item: h.item, profit: h.profit, empty: before.cargo === 0 });
-            lastTrip[t.id] = h.trip;
+        for (const trip of newTrips(t, before)) {
+          trips.push(trip);
+          if (chronicle) {
+            const firstDay = 1 + Math.floor(stepAt / SIM_SECONDS_PER_DAY);
+            const stepLen = Math.min(SIM_STEP_SECONDS, totalSeconds - stepAt); // the last step can be short
+            const inFirstDay = (firstDay * SIM_SECONDS_PER_DAY - stepAt) / stepLen; // share of the step before midnight
+            const draw = (hashSeed(seed, t.id, trip.n, 'chronicle-day') % 10000) / 10000;
+            arrivals.push({
+              day: Math.min(days, draw < inFirstDay ? firstDay : firstDay + 1),
+              trader: t.id, state: chronicleTrader(t), trip, rescued: rescues[t.id] > before.rescues,
+            });
           }
         }
       },
     });
     for (const n of Object.values(switchedTo)) if (n >= 2) strategy.herds += 1;
-    return buildTraderReport({ days, seed, traders, trips, rescues, living, pressure, market, strategy });
+    while (chronicle && closedDays < days) closeDay(closedDays + 1);
+    const report = buildTraderReport({ days, seed, traders, trips, rescues, living, pressure, market, strategy });
+    if (chronicle) report.chronicle = news;
+    return report;
   } finally {
     console.log = log;
     for (const k of Object.keys(WORLD_STATE)) delete WORLD_STATE[k];
@@ -1550,12 +1630,20 @@ async function main() {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
 
+  // Chronicle: what the catch-up did, written up as one edition after pressure is folded.
+  const chronicleTrips = [], chronicleRescues = [];
+  let chronicleReady = false;
+  let chronicleOut = null; // the new world_state.chronicle, when this run has one to save
+
   if (RESET_TRADERS || !traders || traders.length === 0) {
     // Seed initial state
     console.log(RESET_TRADERS
       ? `[WORLD SIM] RESET_TRADERS set — re-seeding ${TRADER_DEFS.length} trader(s) to a fresh post-rebalance state`
       : '[WORLD SIM] No traders found — seeding initial state');
     traders = TRADER_DEFS.map((def, i) => makeSeedTrader(def, i, nowIso));
+    // Fresh traders: the chronicle's stored snapshot (best worth, richest
+    // trader) belongs to the old ones, so keep the editions and drop it.
+    if (WORLD_STATE_LOADED) chronicleOut = { editions: readEditions(CHRONICLE_STORED).reverse(), last: null };
   } else {
     // Catch up the real time since the last run, all in memory: trader trades
     // move PRESSURE_MAP directly (written once in aggregateMarketPressure).
@@ -1566,13 +1654,18 @@ async function main() {
     } else {
       const elapsed = catchUpSeconds(now, traders);
       const before = Object.fromEntries(traders.map(t => [t.id, { trips: t.trips_completed || 0, gold: t.gold, rescues: 0, living: 0 }]));
-      const onRescue = ({ trader }) => { before[trader].rescues += 1; };
+      const onRescue = ({ trader }) => { before[trader].rescues += 1; chronicleRescues.push(trader); };
       const onLivingCost = ({ trader, amount }) => { before[trader].living += amount; };
       const log = console.log;
       console.log = () => {}; // per-trip lines would flood the Actions log; summary below
       try {
-        advanceTraders(traders, elapsed, { nowIso, startMs: now - elapsed * 1000, tailFold: false, onRescue, onLivingCost });
+        advanceTraders(traders, elapsed, {
+          nowIso, startMs: now - elapsed * 1000, tailFold: false, onRescue, onLivingCost,
+          beforeTick: (t) => tripProbe(t),
+          afterTick: (t, probe) => { chronicleTrips.push(...newTrips(t, probe)); },
+        });
       } finally { console.log = log; }
+      chronicleReady = true;
       console.log(`[WORLD SIM] Caught up ${Math.round(elapsed / 60)} min of trading`);
       for (const t of traders) {
         const b = before[t.id];
@@ -1603,6 +1696,23 @@ async function main() {
 
   await aggregateMarketPressure(nowIso);
 
+  // One chronicle edition per tick that caught up and has news (reset and
+  // no-state runs skip it; a quiet tick only moves the snapshot on).
+  if (chronicleReady) {
+    try {
+      chronicleOut = nextEdition(CHRONICLE_STORED, {
+        traders: traders.map(chronicleTrader), pressure: PRESSURE_MAP,
+        trips: chronicleTrips, rescues: chronicleRescues,
+        at: nowIso, seed: WORLD_STATE.seed || 0, names: CHRONICLE_NAMES, skipQuiet: true,
+      });
+      const latest = chronicleOut.editions[chronicleOut.editions.length - 1];
+      if (latest && latest.at === nowIso) console.log(`[CHRONICLE] Edition ${latest.edition}: ${latest.headlines.map(h => h.text).join(' | ')}`);
+      else console.log('[CHRONICLE] Nothing newsworthy this tick');
+    } catch (e) {
+      console.warn('[CHRONICLE] Could not write an edition (non-fatal):', e.message);
+    }
+  }
+
   // Tick world state: drift, hunger, bank solvency, events, contracts — then save all back
   tickMarketDrift();
   tickHunger();
@@ -1620,6 +1730,7 @@ async function main() {
         market_drift_day: MARKET_DRIFT_DAY,
         contract_boards:  CONTRACT_BOARDS,
         contract_regen:   writeAggWatermark(CONTRACT_REGEN_DAY, PRESSURE_LAST_EVENT_ID),
+        ...(chronicleOut ? { chronicle: chronicleOut } : {}),
       }),
     });
     console.log(`[WORLD_STATE] Saved drift (day ${MARKET_DRIFT_DAY}), ${WORLD_EVENTS.length} event(s), ${Object.keys(CONTRACT_BOARDS).length} contract board(s)`);
