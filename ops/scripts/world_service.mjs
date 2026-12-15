@@ -8,7 +8,8 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { decideRoute as coreDecideRoute, traderRng, cityDwellSeconds, routeSeconds, ROUTE_SECONDS, DEFAULT_ROUTE_SECONDS } from '../../src/sim/trader_core.js';
+import { decideRoute as coreDecideRoute, traderRng, hashSeed, cityDwellSeconds, routeSeconds, ROUTE_SECONDS, DEFAULT_ROUTE_SECONDS } from '../../src/sim/trader_core.js';
+import { detectFacts as chronicleFacts, chronicleDay, crownHolder } from '../../src/sim/chronicle.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ycjhcsxxtinipwailbjb.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inljamhjc3h4dGluaXB3YWlsYmpiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzM2NTc1MDAsImV4cCI6MjA4OTIzMzUwMH0.cBEiiVExRAnWVeUV3v6ZLYmcPe1hnPc4wdmKSvkRahY';
@@ -1374,7 +1375,35 @@ function advanceTraders(traders, totalSeconds, {
   if (pressure && tailFold && totalSeconds > 0) fold(); // the tail, so nothing is left over
 }
 
-function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
+// What the chronicle sees of one trader. Worth (gold + what the cargo on board
+// cost), gear and focus only change when a trip arrives: buying cargo moves gold
+// into cargo_cost, so worth stays put on departure. (A permit bought at departure
+// would lower it unseen until the next arrival; PERMIT_ITEMS is empty today.)
+function chronicleTrader(t) {
+  return {
+    id: t.id, name: t.name, gold: t.gold, worth: t.gold + (Number(t.cargo_cost) || 0),
+    gearTier: t.gear_tier || 0, focus: t.preferred_item || null,
+  };
+}
+
+// The world at a day boundary. peakWorth carries each trader's best worth so a
+// milestone is news only the first time. Pressure changes only at a fold (every
+// SIM_AGGREGATE_SECONDS, ~3.3 days), which runs after onStep has closed the
+// days before it, so a fold is seen by the day it happens in; between folds
+// there is no market news because the market did not move.
+function chronicleSnapshot(day, list, prev) {
+  const peak = Object.fromEntries((prev?.traders || []).map(t => [t.id, t.peakWorth]));
+  const traders = list.map(t => ({ ...t, peakWorth: Math.max(t.worth, peak[t.id] ?? t.worth) }));
+  return { day, leader: crownHolder(prev?.leader ?? null, traders), traders, pressure: { ...PRESSURE_MAP } };
+}
+
+const CHRONICLE_NAMES = {
+  items: Object.fromEntries(ITEMS.map(i => [i.id, i.name])),
+  cities: Object.fromEntries(CITIES.map(c => [c, c[0].toUpperCase() + c.slice(1)])),
+  gear: GEAR_TIERS.map(g => g.name),
+};
+
+function simulateTraders({ days = 30, seed = 1, pressure = true, chronicle = false } = {}) {
   const saved = {
     world: { ...WORLD_STATE },
     events: WORLD_EVENTS.slice(),
@@ -1412,9 +1441,39 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
     const switchedTo = {};
     const totalSeconds = days * SIM_SECONDS_PER_DAY;
 
+    // Chronicle: at each day boundary compare the world with the day before.
+    // Steps are 60s and days 90s, and trips only arrive at step ends, so dating an
+    // arrival by its step gives odd days two steps and even days one (~3x quieter).
+    // Instead an arrival in a step that straddles midnight goes to either day, by
+    // a seeded draw weighted by how much of the step each day holds, and waits in
+    // `arrivals` until its day closes.
+    const news = [];
+    const traderNames = Object.fromEntries(traders.map(t => [t.id, t.name]));
+    const mirror = Object.fromEntries(traders.map(t => [t.id, chronicleTrader(t)]));
+    let dayStart = chronicle ? chronicleSnapshot(0, Object.values(mirror)) : null;
+    const arrivals = []; // { day, trader, state, trip, rescued }
+    let closedDays = 0, stepAt = 0;
+    const closeDay = (day) => {
+      const due = arrivals.filter(a => a.day <= day);
+      arrivals.splice(0, arrivals.length, ...arrivals.filter(a => a.day > day));
+      for (const a of due) mirror[a.trader] = a.state;
+      const snap = chronicleSnapshot(day, Object.values(mirror), dayStart);
+      const facts = chronicleFacts(dayStart, snap, {
+        trips: due.map(a => a.trip),
+        rescues: due.filter(a => a.rescued).map(a => a.trader),
+      });
+      news.push(chronicleDay({ day, facts, seed, names: CHRONICLE_NAMES, traders: traderNames }));
+      dayStart = snap;
+      closedDays = day;
+    };
+
     advanceTraders(traders, totalSeconds, {
       nowIso: SIM_NOW_ISO, pressure, onRescue, onLivingCost,
       onStep: (elapsed) => {
+        // Steps (60s) and days (90s) don't line up: close each day at the first step past it.
+        // Every arrival before this step is queued, so each finished day can close.
+        stepAt = elapsed;
+        while (chronicle && closedDays < Math.floor(elapsed / SIM_SECONDS_PER_DAY)) closeDay(closedDays + 1);
         WORLD_STATE.day = 1 + Math.floor(elapsed / SIM_SECONDS_PER_DAY);
         // Herds are counted per live-tick window (MAX_TICK), where live reviews share a board.
         if (elapsed % MAX_TICK === 0) {
@@ -1434,6 +1493,7 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
         focus: t.preferred_item,
         from: t.state === 'traveling' ? t.from_id : null,
         cargo: Object.values(t.inv || {}).reduce((a, q) => a + (q || 0), 0),
+        rescues: rescues[t.id],
       }),
       afterTick: (t, before) => {
         if (before.focus && t.preferred_item !== before.focus) { // a first pick is not a switch
@@ -1442,14 +1502,28 @@ function simulateTraders({ days = 30, seed = 1, pressure = true } = {}) {
         }
         for (const h of t.profit_history) {
           if (h.trip > lastTrip[t.id]) {
-            trips.push({ trader: t.id, from: before.from, to: h.to, item: h.item, profit: h.profit, empty: before.cargo === 0 });
+            const trip = { trader: t.id, from: before.from, to: h.to, item: h.item, profit: h.profit, empty: before.cargo === 0 };
+            trips.push(trip);
             lastTrip[t.id] = h.trip;
+            if (chronicle) {
+              const firstDay = 1 + Math.floor(stepAt / SIM_SECONDS_PER_DAY);
+              const stepLen = Math.min(SIM_STEP_SECONDS, totalSeconds - stepAt); // the last step can be short
+              const inFirstDay = (firstDay * SIM_SECONDS_PER_DAY - stepAt) / stepLen; // share of the step before midnight
+              const draw = (hashSeed(seed, t.id, h.trip, 'chronicle-day') % 10000) / 10000;
+              arrivals.push({
+                day: Math.min(days, draw < inFirstDay ? firstDay : firstDay + 1),
+                trader: t.id, state: chronicleTrader(t), trip, rescued: rescues[t.id] > before.rescues,
+              });
+            }
           }
         }
       },
     });
     for (const n of Object.values(switchedTo)) if (n >= 2) strategy.herds += 1;
-    return buildTraderReport({ days, seed, traders, trips, rescues, living, pressure, market, strategy });
+    while (chronicle && closedDays < days) closeDay(closedDays + 1);
+    const report = buildTraderReport({ days, seed, traders, trips, rescues, living, pressure, market, strategy });
+    if (chronicle) report.chronicle = news;
+    return report;
   } finally {
     console.log = log;
     for (const k of Object.keys(WORLD_STATE)) delete WORLD_STATE[k];
