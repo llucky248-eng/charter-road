@@ -211,6 +211,15 @@ test('unknown ids fall back to readable words, never "undefined"', () => {
   assert(!/undefined|NaN|null|\[object/.test(text), text);
 });
 
+test('a trip with no known origin is worded without one', () => {
+  for (let day = 1; day <= 30; day++) {
+    for (const kind of ['big_haul', 'arrival', 'bad_trip']) {
+      const text = ch.writeHeadline({ kind, trader: 'a', from: null, to: 'ashport', item: 'silver', profit: 90 }, { ...ctx, day });
+      assert(!/far town/.test(text), `${kind} day ${day}: "${text}"`);
+    }
+  }
+});
+
 test('chronicleDay ranks by weight, caps the count and fills a quiet day', () => {
   const facts = [
     { kind: 'focus_switch', trader: 'a', from: 'grain', to: 'silver', weight: 10 },
@@ -315,6 +324,154 @@ test('chronicle_report --text prints a readable gazette', () => {
 test('chronicle_report rejects bad --days', () => {
   const r = spawnSync('node', [join(ROOT, 'ops/scripts/chronicle_report.mjs'), '--days', '0'], { encoding: 'utf8' });
   assertEqual(r.status, 2, 'exit code');
+});
+
+// ── Live editions (world_state.chronicle) ───────────────────────────────────
+console.log('\nchronicle: live editions');
+
+const liveTraders = (goldA, goldB, gearA = 0) => [
+  { id: 'a', name: 'Ann', gold: goldA, worth: goldA, gearTier: gearA, focus: 'grain' },
+  { id: 'b', name: 'Bo', gold: goldB, worth: goldB, gearTier: 0, focus: 'ink' },
+];
+const edition = (stored, traders, extra = {}) => ch.nextEdition(stored, {
+  traders, pressure: {}, trips: [], rescues: [], at: '2026-12-15T10:00:00.000Z', seed: 9, names: NAMES, ...extra,
+});
+
+test('advanceSnapshot carries the best worth and the crown forward', () => {
+  const s1 = ch.advanceSnapshot(null, { day: 1, traders: liveTraders(100, 90), pressure: {} });
+  assertEqual(s1.leader, 'a', 'first leader');
+  assertEqual(s1.traders[0].peakWorth, 100, 'peak');
+  const s2 = ch.advanceSnapshot(s1, { day: 2, traders: liveTraders(60, 105), pressure: {} });
+  assertEqual(s2.traders[0].peakWorth, 100, 'peak kept after a dip');
+  assertEqual(s2.leader, 'b', 'clear overtake (105 > 60 × margin)');
+});
+
+test('nextEdition starts a chronicle from nothing and numbers editions', () => {
+  const e1 = edition(undefined, liveTraders(100, 90));
+  assertEqual(e1.editions.length, 1, 'one edition');
+  assertEqual(e1.editions[0].edition, 1, 'numbered from 1');
+  assertEqual(e1.editions[0].at, '2026-12-15T10:00:00.000Z', 'stamped');
+  assert(e1.last && Array.isArray(e1.last.traders), 'keeps the snapshot for next time');
+  const e2 = edition(e1, liveTraders(1100, 90, 1), { at: '2026-12-15T14:00:00.000Z' });
+  assertEqual(e2.editions[1].edition, 2, 'second edition');
+  const kinds2 = e2.editions[1].headlines.map(h => h.kind);
+  assert(kinds2.includes('upgrade') && kinds2.includes('milestone'), `news since the last edition: ${kinds2}`);
+});
+
+test('nextEdition reports the trips and rescues it was given', () => {
+  const e1 = edition(undefined, liveTraders(100, 90));
+  const e2 = edition(e1, liveTraders(100, 90), {
+    trips: [{ trader: 'a', from: 'ironholt', to: 'ashport', item: 'silver', profit: 120, empty: false }],
+    rescues: ['b'],
+  });
+  const kinds = e2.editions[1].headlines.map(h => h.kind);
+  assert(kinds.includes('big_haul') && kinds.includes('hard_times'), `kinds ${kinds}`);
+  assert(e2.editions[1].headlines.some(h => h.text.includes('Ann') && h.text.includes('Silver Ore')), 'names from the snapshot');
+});
+
+test('nextEdition keeps only the newest editions', () => {
+  let st;
+  for (let i = 0; i < ch.CHRONICLE_LIVE.keepEditions + 5; i++) st = edition(st, liveTraders(100 + i, 90));
+  assertEqual(st.editions.length, ch.CHRONICLE_LIVE.keepEditions, 'capped');
+  assertEqual(st.editions.at(-1).edition, ch.CHRONICLE_LIVE.keepEditions + 5, 'numbering continues');
+});
+
+test('nextEdition survives junk in the stored column (it is publicly writable)', () => {
+  for (const junk of [null, 'x', 42, [], { editions: 'no', last: 7 }, { editions: [null, { edition: 'x' }], last: { traders: 'no' } }]) {
+    const st = edition(junk, liveTraders(100, 90));
+    assertEqual(st.editions.length, 1, `junk ${JSON.stringify(junk)}`);
+  }
+});
+
+test('nextEdition is deterministic', () => {
+  const a = JSON.stringify(edition(edition(undefined, liveTraders(100, 90)), liveTraders(400, 90, 1)));
+  const b = JSON.stringify(edition(edition(undefined, liveTraders(100, 90)), liveTraders(400, 90, 1)));
+  assertEqual(a, b, 'same input, same edition');
+});
+
+test('a junk edition number cannot freeze the numbering', () => {
+  const junk = { editions: [{ edition: 2 ** 53, headlines: [{ kind: 'x', text: 'spam' }] }, { edition: 1e300, headlines: [{ kind: 'x', text: 'spam' }] }] };
+  assertEqual(ch.readEditions(junk).length, 0, 'absurd edition numbers dropped');
+  const st = edition(junk, liveTraders(100, 90));
+  assertEqual(st.editions.at(-1).edition, 1, 'numbering restarts');
+});
+
+test('a forged best-worth cannot silence milestones forever', () => {
+  const forged = { editions: [], last: { traders: [{ id: 'a', name: 'Ann', gold: 100, peakWorth: 1e12 }, { id: 'b', name: 'Bo', gold: 90 }] } };
+  const st = edition(forged, liveTraders(1100, 90));
+  assert(st.editions.at(-1).headlines.some(h => h.kind === 'milestone'), `milestone still reported: ${JSON.stringify(st.editions.at(-1).headlines)}`);
+});
+
+test('skipQuiet: a tick with nothing to report adds no edition but moves the snapshot on', () => {
+  const e1 = edition(undefined, liveTraders(100, 90), { trips: [{ trader: 'a', from: 'ashport', to: 'ironholt', item: 'grain', profit: 15, empty: false }] });
+  const e2 = edition(e1, liveTraders(101, 90), { skipQuiet: true });
+  assertEqual(e2.editions.length, 1, 'no quiet edition stored');
+  assertEqual(e2.last.traders[0].gold, 101, 'snapshot updated');
+  const e3 = edition(e2, liveTraders(101, 90));
+  assertEqual(e3.editions.at(-1).headlines[0].kind, 'quiet', 'without skipQuiet a quiet edition is written');
+});
+
+test('readEditions returns clean editions, newest first', () => {
+  let st;
+  for (let i = 0; i < 4; i++) st = edition(st, liveTraders(100 + 300 * i, 90));
+  const read = ch.readEditions(st, 2);
+  assertEqual(read.length, 2, 'limit');
+  assertEqual(read[0].edition, 4, 'newest first');
+  assert(read[0].headlines.length >= 1, 'headlines');
+});
+
+test('readEditions drops or trims anything malformed', () => {
+  const long = 'x'.repeat(1000);
+  const stored = { editions: [
+    null, 'junk', { edition: 'two' },
+    { edition: 3, at: 5, headlines: [{ kind: 'quiet', text: 'ok' }, { text: 12 }, null, { kind: 'big_haul', text: long }] },
+    { edition: 4, at: '2026-12-15T10:00:00Z', headlines: 'nope' },
+  ] };
+  const read = ch.readEditions(stored);
+  assertEqual(read.length, 1, 'only edition 3 has headlines');
+  assertEqual(read[0].at, null, 'non-string time dropped');
+  assertEqual(read[0].headlines.length, 2, 'bad headlines dropped');
+  assert(read[0].headlines[1].text.length <= ch.CHRONICLE_LIVE.maxTextLength, 'long text trimmed');
+  assertEqual(ch.readEditions(null).length, 0, 'null');
+  assertEqual(ch.readEditions({ editions: new Array(50).fill({ edition: 1, headlines: [{ kind: 'q', text: 't' }] }) }).length,
+    ch.CHRONICLE_LIVE.keepEditions, 'never more than keepEditions');
+});
+
+// ── Wiring (live ticker + game) ─────────────────────────────────────────────
+console.log('\nchronicle: wiring');
+
+const wsSrc = readFileSync(join(ROOT, 'ops/scripts/world_service.mjs'), 'utf8');
+const mainSrc = readFileSync(join(ROOT, 'src/main.js'), 'utf8');
+
+test('the world ticker loads and saves world_state.chronicle', () => {
+  const load = wsSrc.slice(wsSrc.indexOf('async function loadWorldState'), wsSrc.indexOf('// The id of the newest trade event'));
+  assert(/select=[^'"]*\bchronicle\b/.test(load), 'loadWorldState selects chronicle');
+  const main = wsSrc.slice(wsSrc.indexOf('async function main()'));
+  assert(/nextEdition\(/.test(main), 'main() writes an edition');
+  assert(/chronicle:\s/.test(main.slice(main.indexOf("world_state?id=eq.main"))), 'the world_state PATCH carries chronicle');
+});
+
+test('a trader reset starts the chronicle snapshot afresh', () => {
+  const main = wsSrc.slice(wsSrc.indexOf('async function main()'));
+  const reset = main.slice(main.indexOf('if (RESET_TRADERS ||'), main.indexOf('} else {', main.indexOf('if (RESET_TRADERS ||')));
+  assert(/last:\s*null/.test(reset) || /chronicleReset/.test(reset), 'reset path clears the stored chronicle snapshot');
+  assert(/skipQuiet:\s*true/.test(main), 'live ticks skip quiet editions');
+});
+
+test('the live catch-up and simulateTraders record trips the same way', () => {
+  const main = wsSrc.slice(wsSrc.indexOf('async function main()'));
+  const sim = wsSrc.slice(wsSrc.indexOf('function simulateTraders'), wsSrc.indexOf('function buildTraderReport'));
+  for (const [name, body] of [['main', main], ['simulateTraders', sim]]) {
+    assert(/tripProbe\(/.test(body) && /newTrips\(/.test(body), `${name} uses tripProbe/newTrips`);
+  }
+});
+
+test('the game reads the chronicle through readEditions and escapes it', () => {
+  assert(/world_state\?id=eq\.main&select=[^`'"]*\bchronicle\b/.test(mainSrc), 'world_state sync selects chronicle');
+  assert(/sim\/chronicle\.js\?v=/.test(mainSrc), 'chronicle.js loaded with the build version');
+  assert(/readEditions\(/.test(mainSrc), 'uses readEditions');
+  const board = mainSrc.slice(mainSrc.indexOf('function chronicleBoardHtml'));
+  assert(board.length > 0 && /htmlEscape\(h\.text\)/.test(board.slice(0, 1500)), 'headline text is escaped');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

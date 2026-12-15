@@ -412,3 +412,11 @@ BEGIN
 END;
 $$;
 GRANT EXECUTE ON FUNCTION upsert_city_treasury(TEXT, INT, JSONB, JSONB, JSONB, TIMESTAMPTZ) TO anon;
+
+-- 7. Road Chronicle (applied 2026-12-15): the world ticker writes one edition of
+-- headlines per tick ({ editions, last }, src/sim/chronicle.js nextEdition).
+-- world_state is publicly writable, so the game only reads it via readEditions
+-- (shape-checked, length-capped, escaped); the size cap bounds what anyone can store.
+ALTER TABLE world_state ADD COLUMN IF NOT EXISTS chronicle JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE world_state DROP CONSTRAINT IF EXISTS world_state_chronicle_size;
+ALTER TABLE world_state ADD CONSTRAINT world_state_chronicle_size CHECK (pg_column_size(chronicle) < 65536);

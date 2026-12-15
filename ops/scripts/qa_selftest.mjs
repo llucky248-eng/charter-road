@@ -332,6 +332,50 @@ async function checkContractReplaceAndAbandon() {
   console.log('QA_PASS: contract-replace-abandon');
 }
 
+// The city notice board shows the Road Chronicle from world_state.chronicle.
+// The column is publicly writable, so markup in a headline must stay text.
+async function checkChronicleBoard() {
+  const browser = await chromium.launch(launchOptions);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+
+  await page.goto(activeUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+  await page.waitForFunction(() => {
+    // @ts-ignore
+    return window.__QA && window.__QA.status && window.__QA.status !== 'pending';
+  }, { timeout: 30_000 });
+
+  const outcome = await page.evaluate(async () => {
+    // @ts-ignore
+    const api = window.__QA.api;
+    if (typeof api.setChronicle !== 'function') return { ok: false, reason: 'setChronicle QA helper missing' };
+    const ready = await api.setChronicle({ editions: [
+      { edition: 1, at: '2026-12-15T08:00:00.000Z', headlines: [{ kind: 'quiet', text: 'Older news from the roads' }] },
+      { edition: 2, at: '2026-12-15T12:00:00.000Z', headlines: [
+        { kind: 'big_haul', text: 'Ann hauls Silver Ore to Ashport' },
+        { kind: 'glut', text: '<img src=x onerror="window.__pwned=1">Grain piles up' },
+      ] },
+    ] });
+    if (!ready) return { ok: false, reason: 'chronicle module did not load' };
+    if (!api.openContractsUI('valdenmere')) return { ok: false, reason: 'contracts UI did not open' };
+    const box = document.querySelector('.cr-chronicle');
+    if (!box) return { ok: false, reason: 'no .cr-chronicle section on the board' };
+    const text = box.textContent || '';
+    const shows = text.includes('Ann hauls Silver Ore to Ashport') && text.includes('Older news from the roads');
+    const newestFirst = text.indexOf('Ann hauls') < text.indexOf('Older news');
+    const escaped = !box.querySelector('img') && text.includes('<img');
+    api.closeUI();
+    // @ts-ignore
+    return { ok: shows && newestFirst && escaped && !window.__pwned, shows, newestFirst, escaped };
+  });
+
+  await browser.close();
+
+  if (!outcome || !outcome.ok) {
+    die(`chronicle-board: ${outcome?.reason || JSON.stringify(outcome)}`);
+  }
+  console.log('QA_PASS: chronicle-board');
+}
+
 // Bank deposit buttons must scale with the player's wealth (10%/50%/100% of
 // gold) rather than the old fixed +10/+50/+100, and a click must deposit the
 // labelled amount.
@@ -874,6 +918,7 @@ async function check2DOptOut() {
     await checkSellTabFiltering();
     await checkMobileMarketQtyButtons();
     await checkContractReplaceAndAbandon();
+    await checkChronicleBoard();
     await checkBankDepositScaling();
     await checkNavPickerEta();
     await checkContractBoardHints();

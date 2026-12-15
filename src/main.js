@@ -79,7 +79,7 @@
   // --- QA harness (used by Playwright CI)
   const NPC_DIAG_ENABLED = new URLSearchParams(location.search).get('npcdiag') === '1';
 
-  const NPC_DIAG_BUILD = 'v0.5.60'; // single version - updated by ops/scripts/bump_version.mjs
+  const NPC_DIAG_BUILD = 'v0.5.61'; // single version - updated by ops/scripts/bump_version.mjs
   const __NPCDIAG_STATE = {
     enabled: NPC_DIAG_ENABLED,
     state: 'init',
@@ -579,6 +579,17 @@ ${line4}`;
 
       /** QA helper: snapshot of the player's price ledger (for assertions). */
       priceLedger: () => structuredClone(player.priceLedger || {}),
+
+      /** QA helper: replace the synced world_state.chronicle (resolves once chronicle.js is loaded). */
+      setChronicle: async (stored) => {
+        try {
+          await CHRONICLE_CORE_READY;
+          setWorldChronicle(stored, { announce: false });
+          return true;
+        } catch (e) {
+          return false;
+        }
+      },
 
       /** QA helper: open the contracts board at a city and render. */
       openContractsUI: (cityId = 'valdenmere') => {
@@ -3607,7 +3618,7 @@ const NPC_INTERACT_RADIUS = 18;
 
       // ── 2. World time + events from world_state ──
       const wsRows = await fetch(
-        `${ECONOMY.url}/rest/v1/world_state?id=eq.main&select=day,frac,seed,active_events,market_drift,contract_boards`,
+        `${ECONOMY.url}/rest/v1/world_state?id=eq.main&select=day,frac,seed,active_events,market_drift,contract_boards,chronicle`,
         { headers: { apikey: ECONOMY.key, Authorization: `Bearer ${ECONOMY.key}` } }
       ).then(r => r.ok ? r.json() : []).catch(() => []);
       if (wsRows.length > 0) {
@@ -3622,6 +3633,8 @@ const NPC_INTERACT_RADIUS = 18;
             if (newest) toast(`World event: ${newest.name}`, 4);
           }
         }
+        // Road Chronicle: newest editions for the notice board (+ a toast for a new one)
+        if ('chronicle' in ws) setWorldChronicle(ws.chronicle);
         // Sync market drift — server is authoritative; overrides local random drift
         if (ws.market_drift && typeof ws.market_drift === 'object') {
           for (const cid of Object.keys(marketDrift)) {
@@ -4408,6 +4421,55 @@ let TRADER_CORE = null;
 const TRADER_CORE_READY = import(new URL('./sim/trader_core.js?v=' + NPC_DIAG_BUILD.replace(/^v/, ''), MAIN_SCRIPT_URL).href)
   .then((mod) => { TRADER_CORE = mod; return mod; });
 TRADER_CORE_READY.catch((e) => console.warn('[TRADERS] trader_core failed to load; local trader fallback disabled:', e?.message || e));
+
+// The Road Chronicle: the world ticker writes one edition of headlines per tick
+// to world_state.chronicle (src/sim/chronicle.js, tested by chronicle_tests.mjs).
+// That column is publicly writable, so it is only ever read through
+// readEditions (shape-checked, length-capped) and shown escaped.
+let CHRONICLE_CORE = null;
+const CHRONICLE_CORE_READY = import(new URL('./sim/chronicle.js?v=' + NPC_DIAG_BUILD.replace(/^v/, ''), MAIN_SCRIPT_URL).href)
+  .then((mod) => { CHRONICLE_CORE = mod; return mod; });
+CHRONICLE_CORE_READY.catch((e) => console.warn('[CHRONICLE] chronicle.js failed to load; no news board:', e?.message || e));
+const worldChronicle = { stored: null, seen: 0, synced: false };
+
+function chronicleEditions(n) {
+  return CHRONICLE_CORE ? CHRONICLE_CORE.readEditions(worldChronicle.stored, n) : [];
+}
+
+// New stored chronicle from a world_state sync. A newer edition than the last
+// one seen is announced with a toast (not on the first sync of a session).
+function setWorldChronicle(stored, { announce = true } = {}) {
+  if (!CHRONICLE_CORE) { worldChronicle.stored = stored; return; } // can't tell what is new yet
+  worldChronicle.stored = stored;
+  const newest = chronicleEditions(1)[0];
+  if (announce && worldChronicle.synced && newest && newest.edition > worldChronicle.seen) {
+    toast(`📰 ${newest.headlines[0].text}`, 5);
+  }
+  if (newest) worldChronicle.seen = Math.max(worldChronicle.seen, newest.edition);
+  worldChronicle.synced = true;
+}
+
+function chronicleAgo(at) {
+  const t = Date.parse(at || '');
+  if (!Number.isFinite(t)) return '';
+  const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
+}
+
+// The news section of a city's notice (contracts) board: the newest editions.
+function chronicleBoardHtml(n = 2) {
+  const eds = chronicleEditions(n);
+  if (!eds.length) return '';
+  const blocks = eds.map((ed, i) => {
+    const when = chronicleAgo(ed.at);
+    const lines = ed.headlines.map(h => `<div class="cr-card-sub" style="margin:2px 0;${i === 0 ? 'font-weight:700' : 'color:#a09060'}">• ${htmlEscape(h.text)}</div>`).join('');
+    return `<div style="margin-top:6px"><div class="cr-card-sub" style="color:#a09060">${i === 0 ? 'Latest' : 'Earlier'} · edition ${ed.edition}${when ? ` · ${htmlEscape(when)}` : ''}</div>${lines}</div>`;
+  });
+  return `<div class="cr-chronicle" aria-label="Road Chronicle" style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(160,144,96,0.35)">
+    <div class="cr-card-title">📰 Road Chronicle</div>${blocks.join('')}</div>`;
+}
 
 /**
  * Decide the next trip for a trader with this client's prices.
@@ -6918,7 +6980,7 @@ function drawNpcBubble() {
 
   // Iteration notes (rendered into the bottom textbox)
   const ITERATION = {
-    version: 'v0.5.60',
+    version: 'v0.5.61',
     whatsNew: [
       'Trading feels alive: when you buy, coins fly from your gold into the goods and the goods fly into your pack; when you sell, your goods go to the merchant and a shower of coins flies into your purse. The row you traded flashes (blue for buying, gold for selling), your gold total bounces with a floating "+24g" or "−12g", and the trade buttons press in when tapped. (Calmer if your device asks for reduced motion.)',
       'You can now see the going get tough: in a swamp your wagon sinks into the mud and rocks while the horse high-steps, mud splashes and ripples spread from the wheels and bubbles pop around you; in a forest the wagon lurches over roots, leaves rain down and twigs snap. Sweat drops roll off your trader the whole way, and a "🌀 Stuck in swamp −72%" or "🌲 Thick forest −55%" note tells you why you slowed down.',
@@ -7305,6 +7367,7 @@ function drawNpcBubble() {
       // Board rows show "You hold X/N" per job, so a holdings change must
       // re-render: fold the wanted-item counts for the visible jobs into the key.
       if (c) for (const j of (contracts.byCity[c.id] || [])) key += `|${j.want}:${player.inv[j.want] || 0}`;
+      key += `|ch${chronicleEditions(1)[0]?.edition || 0}`; // a new chronicle edition re-renders the board
     } else if (kind === 'event') {
       key += `|${ui.eventTitle}|${ui.eventText}|${ui.eventSel}|${ui.eventChoices.length}|${ui.eventKind}|${ui.eventDismissable ? 1 : 0}|${ui.eventStakes}`;
     } else if (kind === 'bank') {
@@ -7778,6 +7841,7 @@ function drawNpcBubble() {
               <div class="cr-list" aria-label="Jobs">
                 ${rows.join('') || '<div class="cr-sub">No jobs posted.</div>'}
               </div>
+              ${chronicleBoardHtml()}
             </div>
             <div class="cr-foot">
               <div class="cr-hint">Esc close · ↑/↓ select</div>
@@ -8642,7 +8706,7 @@ function drawNpcBubble() {
   function saveGame(silent = false) {
     const state = {
       saveVersion: SAVE_SCHEMA_VERSION,
-      buildVersion: 'v0.5.60',
+      buildVersion: 'v0.5.61',
       savedAt: Date.now(),
       player: {
         x: player.x,
